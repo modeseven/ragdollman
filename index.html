@@ -1,0 +1,1375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ragdoll Man — Euphoria Mode</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0f0f1a;
+            overflow: hidden;
+            font-family: monospace;
+            color: #888;
+        }
+        canvas { display: block; cursor: grab; }
+        canvas:active { cursor: grabbing; }
+        .hud {
+            position: fixed;
+            bottom: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 13px;
+            color: rgba(255,255,255,0.35);
+            pointer-events: none;
+            text-align: center;
+        }
+        .count {
+            position: fixed;
+            top: 12px;
+            right: 16px;
+            font-size: 14px;
+            color: rgba(255,255,255,0.4);
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <div class="hud">SPACE = spawn &nbsp; B = burster &nbsp; S = sword &nbsp; G = gun &nbsp; R = reset &nbsp; Grab & throw them!</div>
+    <div class="count" id="count"></div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.20.0/matter.min.js"></script>
+    <script>
+        const { Engine, Runner, Bodies, Body, Composite, Constraint, Mouse, MouseConstraint, Events } = Matter;
+
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const countEl = document.getElementById('count');
+        const engine = Engine.create();
+        engine.positionIterations = 10;
+        const runner = Runner.create();
+
+        // --- Sound (Web Audio API) ---
+        let audioCtx;
+        function ensureAudio() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            return audioCtx;
+        }
+
+        function playHit(intensity) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+
+            // Short punchy thud — oscillator + noise
+            const osc = ac.createOscillator();
+            const gain = ac.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(150 + intensity * 10, t);
+            osc.frequency.exponentialRampToValueAtTime(40, t + 0.15);
+            gain.gain.setValueAtTime(Math.min(0.4, 0.15 + intensity * 0.02), t);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+            osc.connect(gain).connect(ac.destination);
+            osc.start(t);
+            osc.stop(t + 0.2);
+
+            // Noise burst for crunch
+            const bufSize = ac.sampleRate * 0.08;
+            const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+            const data = buf.getChannelData(0);
+            for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1) * 0.5;
+            const noise = ac.createBufferSource();
+            const nGain = ac.createGain();
+            noise.buffer = buf;
+            nGain.gain.setValueAtTime(Math.min(0.25, intensity * 0.015), t);
+            nGain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+            noise.connect(nGain).connect(ac.destination);
+            noise.start(t);
+            noise.stop(t + 0.1);
+        }
+
+        function playFuseBeep(progress) {
+            // progress: 0 = just started, 1 = about to blow
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const osc = ac.createOscillator();
+            const gain = ac.createGain();
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(800 + progress * 1200, t);
+            gain.gain.setValueAtTime(0.08 + progress * 0.12, t);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+            osc.connect(gain).connect(ac.destination);
+            osc.start(t);
+            osc.stop(t + 0.06);
+        }
+
+        function playGunshot() {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const osc = ac.createOscillator();
+            const gain = ac.createGain();
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(600, t);
+            osc.frequency.exponentialRampToValueAtTime(80, t + 0.08);
+            gain.gain.setValueAtTime(0.3, t);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+            osc.connect(gain).connect(ac.destination);
+            osc.start(t);
+            osc.stop(t + 0.1);
+            // Snap
+            const bufSize = ac.sampleRate * 0.03;
+            const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+            const data = buf.getChannelData(0);
+            for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1);
+            const noise = ac.createBufferSource();
+            const nGain = ac.createGain();
+            noise.buffer = buf;
+            nGain.gain.setValueAtTime(0.2, t);
+            nGain.gain.exponentialRampToValueAtTime(0.001, t + 0.04);
+            noise.connect(nGain).connect(ac.destination);
+            noise.start(t);
+            noise.stop(t + 0.04);
+        }
+
+        function playSwordSwing() {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const bufSize = ac.sampleRate * 0.15;
+            const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+            const data = buf.getChannelData(0);
+            for (let i = 0; i < bufSize; i++) {
+                const env = 1 - i / bufSize;
+                data[i] = (Math.random() * 2 - 1) * env * 0.3;
+            }
+            const noise = ac.createBufferSource();
+            const filter = ac.createBiquadFilter();
+            const gain = ac.createGain();
+            filter.type = 'bandpass';
+            filter.frequency.setValueAtTime(2000, t);
+            filter.frequency.exponentialRampToValueAtTime(500, t + 0.15);
+            filter.Q.value = 2;
+            noise.buffer = buf;
+            gain.gain.setValueAtTime(0.15, t);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+            noise.connect(filter).connect(gain).connect(ac.destination);
+            noise.start(t);
+            noise.stop(t + 0.15);
+        }
+
+        // --- Voice sounds ---
+        function playGrunt(pitch) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const o1 = ac.createOscillator(), o2 = ac.createOscillator();
+            const g = ac.createGain();
+            o1.type = 'sine'; o1.frequency.setValueAtTime(pitch * 120, t);
+            o1.frequency.exponentialRampToValueAtTime(pitch * 80, t + 0.15);
+            o2.type = 'sine'; o2.frequency.setValueAtTime(pitch * 240, t);
+            o2.frequency.exponentialRampToValueAtTime(pitch * 160, t + 0.15);
+            g.gain.setValueAtTime(0.15, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+            o1.connect(g); o2.connect(g); g.connect(ac.destination);
+            o1.start(t); o1.stop(t + 0.15);
+            o2.start(t); o2.stop(t + 0.15);
+        }
+
+        function playYelp(pitch) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const o = ac.createOscillator(), g = ac.createGain();
+            o.type = 'sine';
+            o.frequency.setValueAtTime(pitch * 400, t);
+            o.frequency.exponentialRampToValueAtTime(pitch * 800, t + 0.08);
+            o.frequency.exponentialRampToValueAtTime(pitch * 500, t + 0.12);
+            g.gain.setValueAtTime(0.18, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+            o.connect(g).connect(ac.destination);
+            o.start(t); o.stop(t + 0.12);
+        }
+
+        function playScream(pitch) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const o1 = ac.createOscillator(), o2 = ac.createOscillator();
+            const lfo = ac.createOscillator(), lfoGain = ac.createGain();
+            const g = ac.createGain();
+            o1.type = 'sine'; o1.frequency.setValueAtTime(pitch * 300, t);
+            o2.type = 'sawtooth'; o2.frequency.setValueAtTime(pitch * 600, t);
+            lfo.type = 'sine'; lfo.frequency.value = 6;
+            lfoGain.gain.value = pitch * 30;
+            lfo.connect(lfoGain); lfoGain.connect(o1.frequency); lfoGain.connect(o2.frequency);
+            g.gain.setValueAtTime(0.12, t);
+            g.gain.linearRampToValueAtTime(0.08, t + 0.15);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+            o1.connect(g); o2.connect(g); g.connect(ac.destination);
+            o1.start(t); o1.stop(t + 0.3);
+            o2.start(t); o2.stop(t + 0.3);
+            lfo.start(t); lfo.stop(t + 0.3);
+        }
+
+        function playPainGroan(pitch) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const o = ac.createOscillator(), g = ac.createGain();
+            o.type = 'sine';
+            o.frequency.setValueAtTime(pitch * 80, t);
+            o.frequency.exponentialRampToValueAtTime(pitch * 50, t + 0.25);
+            g.gain.setValueAtTime(0.12, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+            o.connect(g).connect(ac.destination);
+            o.start(t); o.stop(t + 0.25);
+            // Noise layer
+            const bufSize = ac.sampleRate * 0.1;
+            const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+            const data = buf.getChannelData(0);
+            for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1) * 0.3;
+            const n = ac.createBufferSource(), nG = ac.createGain();
+            n.buffer = buf;
+            nG.gain.setValueAtTime(0.06, t);
+            nG.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+            n.connect(nG).connect(ac.destination);
+            n.start(t); n.stop(t + 0.15);
+        }
+
+        function playDeathCry(pitch) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const o = ac.createOscillator();
+            const lfo = ac.createOscillator(), lfoG = ac.createGain();
+            const g = ac.createGain();
+            o.type = 'sawtooth';
+            o.frequency.setValueAtTime(pitch * 500, t);
+            o.frequency.exponentialRampToValueAtTime(pitch * 100, t + 0.4);
+            lfo.type = 'sine'; lfo.frequency.value = 8;
+            lfoG.gain.value = pitch * 40;
+            lfo.connect(lfoG); lfoG.connect(o.frequency);
+            g.gain.setValueAtTime(0.15, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+            o.connect(g).connect(ac.destination);
+            o.start(t); o.stop(t + 0.4);
+            lfo.start(t); lfo.stop(t + 0.4);
+        }
+
+        function playBattleCry(pitch) {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+            const o1 = ac.createOscillator(), o2 = ac.createOscillator();
+            const g = ac.createGain();
+            o1.type = 'sine';
+            o1.frequency.setValueAtTime(pitch * 200, t);
+            o1.frequency.exponentialRampToValueAtTime(pitch * 500, t + 0.2);
+            o2.type = 'sawtooth';
+            o2.frequency.setValueAtTime(pitch * 400, t);
+            o2.frequency.exponentialRampToValueAtTime(pitch * 700, t + 0.2);
+            g.gain.setValueAtTime(0.1, t);
+            g.gain.linearRampToValueAtTime(0.14, t + 0.08);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+            o1.connect(g); o2.connect(g); g.connect(ac.destination);
+            o1.start(t); o1.stop(t + 0.2);
+            o2.start(t); o2.stop(t + 0.2);
+        }
+
+        function playExplosion() {
+            const ac = ensureAudio();
+            const t = ac.currentTime;
+
+            // Big boom — low oscillator sweep
+            const osc = ac.createOscillator();
+            const gain = ac.createGain();
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(200, t);
+            osc.frequency.exponentialRampToValueAtTime(20, t + 0.5);
+            gain.gain.setValueAtTime(0.5, t);
+            gain.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
+            osc.connect(gain).connect(ac.destination);
+            osc.start(t);
+            osc.stop(t + 0.5);
+
+            // Long noise burst
+            const bufSize = ac.sampleRate * 0.4;
+            const buf = ac.createBuffer(1, bufSize, ac.sampleRate);
+            const data = buf.getChannelData(0);
+            for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1);
+            const noise = ac.createBufferSource();
+            const nGain = ac.createGain();
+            noise.buffer = buf;
+            nGain.gain.setValueAtTime(0.4, t);
+            nGain.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+            noise.connect(nGain).connect(ac.destination);
+            noise.start(t);
+            noise.stop(t + 0.4);
+
+            // Sub-bass thump
+            const sub = ac.createOscillator();
+            const sGain = ac.createGain();
+            sub.type = 'sine';
+            sub.frequency.setValueAtTime(60, t);
+            sub.frequency.exponentialRampToValueAtTime(15, t + 0.3);
+            sGain.gain.setValueAtTime(0.6, t);
+            sGain.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+            sub.connect(sGain).connect(ac.destination);
+            sub.start(t);
+            sub.stop(t + 0.35);
+        }
+
+        let W, H, GROUND_Y;
+        let walls = [];
+
+        function resize() {
+            W = window.innerWidth;
+            H = window.innerHeight;
+            canvas.width = W;
+            canvas.height = H;
+            GROUND_Y = H - 20;
+            if (walls.length) Composite.remove(engine.world, walls);
+            const wo = { isStatic: true, friction: 1.0, restitution: 0.1 };
+            walls = [
+                Bodies.rectangle(W/2, H+10, W+40, 40, wo),
+                Bodies.rectangle(W/2, -10, W+40, 40, wo),
+                Bodies.rectangle(-10, H/2, 40, H+40, wo),
+                Bodies.rectangle(W+10, H/2, 40, H+40, wo),
+            ];
+            Composite.add(engine.world, walls);
+        }
+        resize();
+        window.addEventListener('resize', resize);
+
+        const COLORS = [
+            { normal: '#e0e0e0', stunned: '#ff6666' },
+            { normal: '#66bbff', stunned: '#ff66aa' },
+            { normal: '#66ff88', stunned: '#ffaa44' },
+            { normal: '#ffcc44', stunned: '#ff4444' },
+            { normal: '#ff77ff', stunned: '#ff3333' },
+            { normal: '#77ffff', stunned: '#ff8844' },
+            { normal: '#ffaa77', stunned: '#ff5555' },
+            { normal: '#aa88ff', stunned: '#ff6644' },
+        ];
+
+        const RAGDOLL_TYPES = {
+            normal:    { scale: 1,   hp: 3, chargeForce: 0.002, liftForce: 0.003, label: 'CHARGE!', deathStyle: 'corpse', weapon: null },
+            burster:   { scale: 0.7, hp: 1, chargeForce: 0.003, liftForce: 0.004, label: '!',       deathStyle: 'explode', weapon: null },
+            swordsman: { scale: 1,   hp: 3, chargeForce: 0.002, liftForce: 0.003, label: 'SLASH!',  deathStyle: 'corpse', weapon: 'sword' },
+            gunner:    { scale: 1,   hp: 2, chargeForce: 0.001, liftForce: 0.003, label: 'FIRE!',   deathStyle: 'corpse', weapon: 'gun' },
+        };
+
+        const LIMB_GROUPS = {
+            leftArm:  { jointIndices: [1, 3], limitIndices: [0, 2], bodies: ['upperLeftArm', 'lowerLeftArm'], stumpOffset: [-13, -22] },
+            rightArm: { jointIndices: [2, 4], limitIndices: [1, 3], bodies: ['upperRightArm', 'lowerRightArm'], stumpOffset: [13, -22] },
+            leftLeg:  { jointIndices: [5, 7], limitIndices: [4],    bodies: ['upperLeftLeg', 'lowerLeftLeg'], stumpOffset: [-8, 27] },
+            rightLeg: { jointIndices: [6, 8], limitIndices: [5],    bodies: ['upperRightLeg', 'lowerRightLeg'], stumpOffset: [8, 27] },
+        };
+
+        // --- Explosion particles ---
+        let particles = [];
+
+        function spawnExplosion(x, y, color) {
+            for (let i = 0; i < 20; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = 2 + Math.random() * 6;
+                particles.push({
+                    x, y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed - 3,
+                    life: 1.0,
+                    color,
+                    size: 2 + Math.random() * 4,
+                });
+            }
+        }
+
+        // --- Blood system ---
+        const BLOOD_COLORS = ['#8b0000', '#a00000', '#cc0000', '#660000', '#990000'];
+        let bloodStains = [];
+        const MAX_STAINS = 500;
+
+        function spawnBlood(x, y, count, dirX, dirY) {
+            dirX = dirX || 0;
+            dirY = dirY || 0;
+            for (let i = 0; i < count; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = 1 + Math.random() * 4;
+                particles.push({
+                    x: x + (Math.random() - 0.5) * 10,
+                    y: y + (Math.random() - 0.5) * 10,
+                    vx: Math.cos(angle) * speed + dirX * (0.5 + Math.random()),
+                    vy: Math.sin(angle) * speed - 2 + dirY * (0.5 + Math.random()),
+                    life: 0.8 + Math.random() * 0.2,
+                    color: BLOOD_COLORS[Math.floor(Math.random() * BLOOD_COLORS.length)],
+                    size: 1 + Math.random() * 4,
+                    blood: true,
+                });
+            }
+        }
+
+        // --- Ragdoll factory ---
+        function createRagdoll(x, y, colorIndex, typeName = 'normal') {
+            const type = RAGDOLL_TYPES[typeName];
+            const s = type.scale;
+            const group = Body.nextGroup(true);
+            const partOpts = (extra) => ({
+                collisionFilter: { group },
+                chamfer: { radius: 4 * s },
+                friction: 0.7,
+                restitution: 0.05,
+                ...extra
+            });
+
+            const head          = Bodies.circle(x, y - 115 * s, 22 * s, partOpts({ density: 0.002 }));
+            const torso         = Bodies.rectangle(x, y - 60 * s, 34 * s, 55 * s, partOpts({ density: 0.004 }));
+            const upperLeftArm  = Bodies.rectangle(x - 30 * s, y - 80 * s, 20 * s, 36 * s, partOpts({ density: 0.001 }));
+            const lowerLeftArm  = Bodies.rectangle(x - 30 * s, y - 44 * s, 18 * s, 36 * s, partOpts({ density: 0.001 }));
+            const upperRightArm = Bodies.rectangle(x + 30 * s, y - 80 * s, 20 * s, 36 * s, partOpts({ density: 0.001 }));
+            const lowerRightArm = Bodies.rectangle(x + 30 * s, y - 44 * s, 18 * s, 36 * s, partOpts({ density: 0.001 }));
+            const upperLeftLeg  = Bodies.rectangle(x - 12 * s, y - 12 * s, 22 * s, 42 * s, partOpts({ density: 0.002 }));
+            const lowerLeftLeg  = Bodies.rectangle(x - 12 * s, y + 30 * s, 20 * s, 42 * s, partOpts({ density: 0.0015 }));
+            const upperRightLeg = Bodies.rectangle(x + 12 * s, y - 12 * s, 22 * s, 42 * s, partOpts({ density: 0.002 }));
+            const lowerRightLeg = Bodies.rectangle(x + 12 * s, y + 30 * s, 20 * s, 42 * s, partOpts({ density: 0.0015 }));
+
+            const allBodies = [head, torso, upperLeftArm, lowerLeftArm, upperRightArm, lowerRightArm, upperLeftLeg, lowerLeftLeg, upperRightLeg, lowerRightLeg];
+
+            const joint = (bodyA, bodyB, pA, pB, stiffness = 0.8) => Constraint.create({
+                bodyA, bodyB, pointA: pA, pointB: pB,
+                stiffness, damping: 0.1, length: 0, render: { visible: false }
+            });
+
+            const constraints = [
+                joint(head, torso, { x: 0, y: 18 * s }, { x: 0, y: -27 * s }, 0.95),
+                joint(torso, upperLeftArm,  { x: -13 * s, y: -22 * s }, { x: 0, y: -16 * s }),
+                joint(torso, upperRightArm, { x: 13 * s, y: -22 * s },  { x: 0, y: -16 * s }),
+                joint(upperLeftArm, lowerLeftArm,   { x: 0, y: 16 * s }, { x: 0, y: -16 * s }),
+                joint(upperRightArm, lowerRightArm, { x: 0, y: 16 * s }, { x: 0, y: -16 * s }),
+                joint(torso, upperLeftLeg,  { x: -8 * s, y: 27 * s }, { x: 0, y: -19 * s }),
+                joint(torso, upperRightLeg, { x: 8 * s, y: 27 * s },  { x: 0, y: -19 * s }),
+                joint(upperLeftLeg, lowerLeftLeg,   { x: 0, y: 19 * s }, { x: 0, y: -19 * s }),
+                joint(upperRightLeg, lowerRightLeg, { x: 0, y: 19 * s }, { x: 0, y: -19 * s }),
+            ];
+
+            const limit = (bodyA, bodyB, len) => Constraint.create({
+                bodyA, bodyB, stiffness: 0.02, damping: 0.1, length: len * s, render: { visible: false }
+            });
+
+            const limits = [
+                limit(head, upperLeftArm, 50),
+                limit(head, upperRightArm, 50),
+                limit(lowerLeftArm, torso, 60),
+                limit(lowerRightArm, torso, 60),
+                limit(lowerLeftLeg, torso, 80),
+                limit(lowerRightLeg, torso, 80),
+            ];
+
+            // Weapon bodies
+            let sword = null;
+            let swordConstraint = null;
+            if (type.weapon === 'sword') {
+                sword = Bodies.rectangle(x + 30 * s, y - 44 * s - 20 * s, 4 * s, 40 * s, partOpts({ density: 0.0005 }));
+                sword.isSword = true;
+                allBodies.push(sword);
+                swordConstraint = joint(lowerRightArm, sword, { x: 0, y: 16 * s }, { x: 0, y: 20 * s }, 0.9);
+                constraints.push(swordConstraint);
+            }
+
+            Composite.add(engine.world, [...allBodies, ...constraints, ...limits]);
+
+            return {
+                head, torso,
+                upperLeftArm, lowerLeftArm, upperRightArm, lowerRightArm,
+                upperLeftLeg, lowerLeftLeg, upperRightLeg, lowerRightLeg,
+                allBodies, constraints, limits,
+                sword, swordConstraint,
+                typeName,
+                type,
+                scale: s,
+                colorIndex: colorIndex % COLORS.length,
+                stunTimer: 0,
+                isGrabbed: false,
+                chargeDelay: Math.random() * 120 + 60,
+                hp: type.hp,
+                dead: false,
+                fuse: -1,
+                shootCooldown: 0,
+                voicePitch: (() => {
+                    const base = typeName === 'burster' ? 1.3 : typeName === 'swordsman' ? 0.8 : typeName === 'gunner' ? 0.9 : 1.0;
+                    return base + (colorIndex % COLORS.length) * 0.05 + (Math.random() - 0.5) * 0.1;
+                })(),
+                voiceCooldown: 0,
+                wasAirborne: false,
+                detachedLimbs: new Set(),
+            };
+        }
+
+        // --- Projectile system ---
+        let projectiles = [];
+
+        function fireProjectile(r, target) {
+            const hand = getPoint(r.lowerRightArm, 0, 16 * r.scale);
+            const dx = target.torso.position.x - hand.x;
+            const dy = target.torso.position.y - hand.y;
+            const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+            const speed = 8;
+
+            const bullet = Bodies.circle(hand.x, hand.y, 4, {
+                density: 0.001,
+                friction: 0.01,
+                restitution: 0.3,
+                collisionFilter: { group: 0, category: 2, mask: 0xFFFFFFFF },
+            });
+            bullet.isProjectile = true;
+            bullet.ownerRagdoll = r;
+            bullet.life = 180;
+            Body.setVelocity(bullet, { x: (dx / dist) * speed, y: (dy / dist) * speed });
+            Composite.add(engine.world, bullet);
+            projectiles.push(bullet);
+            playGunshot();
+        }
+
+        // getPoint needs to be available before fireProjectile — move helper up
+        function getPoint(body, ox, oy) {
+            const cos = Math.cos(body.angle);
+            const sin = Math.sin(body.angle);
+            return { x: body.position.x + (ox * cos - oy * sin), y: body.position.y + (ox * sin + oy * cos) };
+        }
+
+        // --- Detach a limb ---
+        function detachLimb(r, limbName) {
+            const group = LIMB_GROUPS[limbName];
+            if (!group) return;
+            r.detachedLimbs.add(limbName);
+
+            // Remove the shoulder/hip constraint (first joint index) but keep elbow/knee
+            // so the detached limb stays as one connected piece
+            const shoulderIdx = group.jointIndices[0];
+            const shoulderConstraint = r.constraints[shoulderIdx];
+            if (shoulderConstraint) Composite.remove(engine.world, shoulderConstraint);
+
+            // Remove relevant angular limits
+            for (const li of group.limitIndices) {
+                const lim = r.limits[li];
+                if (lim) Composite.remove(engine.world, lim);
+            }
+
+            // Free collision filters on detached bodies so they collide independently
+            for (const bName of group.bodies) {
+                const b = r[bName];
+                b.collisionFilter.group = 0;
+                b.collisionFilter.category = 1;
+                b.collisionFilter.mask = 0xFFFFFFFF;
+                b.restitution = 0.4;
+            }
+
+            // Fling the limb away from the torso
+            const upperBody = r[group.bodies[0]];
+            const dx = upperBody.position.x - r.torso.position.x;
+            const dy = upperBody.position.y - r.torso.position.y;
+            const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+            for (const bName of group.bodies) {
+                const b = r[bName];
+                Body.applyForce(b, b.position, {
+                    x: (dx / dist) * 0.008 + (Math.random() - 0.5) * 0.005,
+                    y: (dy / dist) * 0.008 - 0.01,
+                });
+                Body.setAngularVelocity(b, (Math.random() - 0.5) * 0.3);
+            }
+
+            // Drop weapon if this is the weapon arm
+            if (limbName === 'rightArm' && r.swordConstraint) {
+                Composite.remove(engine.world, r.swordConstraint);
+                r.swordConstraint = null;
+                if (r.sword) {
+                    r.sword.collisionFilter.group = 0;
+                    r.sword.restitution = 0.5;
+                }
+            }
+
+            // Blood burst at the stump
+            const stump = getPoint(r.torso, group.stumpOffset[0] * r.scale, group.stumpOffset[1] * r.scale);
+            spawnBlood(stump.x, stump.y, 20, dx * 0.3, dy * 0.3);
+        }
+
+        // --- Explode a ragdoll ---
+        function explodeRagdoll(r) {
+            r.dead = true;
+            r.isGrabbed = false;
+
+            // Remove all constraints (body flies apart)
+            for (const c of r.constraints) Composite.remove(engine.world, c);
+            for (const c of r.limits) Composite.remove(engine.world, c);
+            r.constraints = [];
+            r.limits = [];
+
+            // Allow parts to collide with everything now
+            for (const b of r.allBodies) {
+                b.collisionFilter.group = 0;
+                b.collisionFilter.category = 1;
+                b.collisionFilter.mask = 0xFFFFFFFF;
+                b.restitution = 0.6; // bouncy debris
+                b.friction = 0.3;
+            }
+
+            // Explosive force from torso center
+            const cx = r.torso.position.x;
+            const cy = r.torso.position.y;
+            for (const b of r.allBodies) {
+                const dx = b.position.x - cx;
+                const dy = b.position.y - cy;
+                const dist = Math.max(1, Math.sqrt(dx*dx + dy*dy));
+                const force = 0.015;
+                Body.applyForce(b, b.position, {
+                    x: (dx / dist) * force + (Math.random() - 0.5) * 0.01,
+                    y: (dy / dist) * force - 0.02 + (Math.random() - 0.5) * 0.01,
+                });
+                Body.setAngularVelocity(b, (Math.random() - 0.5) * 0.5);
+            }
+
+            // Particle burst + sound
+            const color = COLORS[r.colorIndex].normal;
+            spawnExplosion(cx, cy, color);
+            spawnBlood(cx, cy, 50, 0, -2);
+            playExplosion();
+
+            updateCount();
+        }
+
+        // --- Corpse a ragdoll (go limp, stay in one piece) ---
+        function corpseRagdoll(r) {
+            r.dead = true;
+            r.isGrabbed = false;
+
+            // Make all joints super loose so body goes floppy
+            for (const c of r.constraints) c.stiffness = 0.05;
+            for (const c of r.limits) c.stiffness = 0.005;
+
+            // Drop sword — remove constraint so it flies loose
+            if (r.swordConstraint) {
+                Composite.remove(engine.world, r.swordConstraint);
+                r.constraints = r.constraints.filter(c => c !== r.swordConstraint);
+                r.swordConstraint = null;
+                if (r.sword) {
+                    r.sword.collisionFilter.group = 0;
+                    r.sword.restitution = 0.5;
+                }
+            }
+
+            // Reduce friction so it slides around
+            for (const b of r.allBodies) {
+                b.friction = 0.2;
+                b.restitution = 0.1;
+            }
+
+            spawnBlood(r.torso.position.x, r.torso.position.y, 25, 0, -1);
+            playHit(30);
+            updateCount();
+        }
+
+        // --- Kill a ragdoll (picks death style from type) ---
+        function killRagdoll(r) {
+            playDeathCry(r.voicePitch);
+            if (r.type.deathStyle === 'corpse') {
+                corpseRagdoll(r);
+            } else {
+                explodeRagdoll(r);
+            }
+        }
+
+        // --- AoE blast (used by burster) ---
+        function aoeBlast(x, y, radius, stunAmount) {
+            for (const r of ragdolls) {
+                if (r.dead) continue;
+                const dx = r.torso.position.x - x;
+                const dy = r.torso.position.y - y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                if (dist < radius) {
+                    damageRagdoll(r, stunAmount);
+                    // Knockback force — stronger the closer they are
+                    const strength = 0.02 * (1 - dist / radius);
+                    const nx = dist > 1 ? dx / dist : (Math.random() - 0.5);
+                    const ny = dist > 1 ? dy / dist : -1;
+                    for (const b of r.allBodies) {
+                        Body.applyForce(b, b.position, {
+                            x: nx * strength + (Math.random() - 0.5) * 0.005,
+                            y: ny * strength - 0.01 + (Math.random() - 0.5) * 0.005,
+                        });
+                    }
+                }
+            }
+        }
+
+        function burstExplode(r) {
+            const cx = r.torso.position.x;
+            const cy = r.torso.position.y;
+
+            // AoE damage to all nearby ragdolls (before self-destruct removes this one)
+            aoeBlast(cx, cy, 150, 60);
+
+            // Self-destruct the burster
+            explodeRagdoll(r);
+
+            // Extra big particle burst
+            const color = COLORS[r.colorIndex].normal;
+            spawnExplosion(cx, cy, '#ff4400');
+            spawnExplosion(cx, cy, '#ffaa00');
+            spawnExplosion(cx, cy, color);
+            spawnBlood(cx, cy, 70, 0, -3);
+        }
+
+        // --- Damage system ---
+        function damageRagdoll(r, stunAmount) {
+            if (r.dead) return;
+
+            const wasAlive = r.stunTimer <= 0;
+            r.stunTimer = Math.max(r.stunTimer, stunAmount);
+
+            // Only lose HP on a fresh stun (not restunning while already stunned)
+            if (wasAlive && stunAmount > 0) {
+                r.hp--;
+                if (r.hp <= 0) {
+                    killRagdoll(r);
+                } else {
+                    spawnBlood(r.torso.position.x, r.torso.position.y, 10 + Math.floor(stunAmount / 5), 0, 0);
+                    playHit(stunAmount);
+                    playPainGroan(r.voicePitch);
+                    // Detach a random limb at 1 HP
+                    if (r.hp === 1 && r.detachedLimbs.size === 0) {
+                        const limbNames = ['leftArm', 'rightArm', 'leftLeg', 'rightLeg'];
+                        detachLimb(r, limbNames[Math.floor(Math.random() * limbNames.length)]);
+                    }
+                }
+            }
+        }
+
+        let ragdolls = [];
+        let spawnCount = 0;
+
+        function spawnOne(x, y, typeName = 'normal') {
+            const r = createRagdoll(x, y, spawnCount, typeName);
+            spawnCount++;
+            ragdolls.push(r);
+            updateCount();
+            return r;
+        }
+
+        function removeAllRagdolls() {
+            const dynamicBodies = Composite.allBodies(engine.world).filter(b => !b.isStatic);
+            Composite.remove(engine.world, dynamicBodies);
+            const allCons = Composite.allConstraints(engine.world).filter(c => c !== mouseConstraint.constraint);
+            Composite.remove(engine.world, allCons);
+            ragdolls = [];
+            particles = [];
+            projectiles = [];
+            bloodStains = [];
+            spawnCount = 0;
+        }
+
+        function spawnInitial() {
+            removeAllRagdolls();
+            spawnOne(W * 0.3, 200);
+            spawnOne(W * 0.7, 200);
+        }
+
+        function updateCount() {
+            const alive = ragdolls.filter(r => !r.dead).length;
+            const total = ragdolls.length;
+            countEl.textContent = alive + ' alive / ' + total + ' total';
+        }
+
+        spawnInitial();
+
+        // --- Mouse ---
+        const mouse = Mouse.create(canvas);
+        const mouseConstraint = MouseConstraint.create(engine, {
+            mouse,
+            constraint: { stiffness: 0.4, damping: 0.05, render: { visible: false } }
+        });
+        Composite.add(engine.world, mouseConstraint);
+
+        function findOwner(body) {
+            return ragdolls.find(r => r.allBodies.includes(body));
+        }
+
+        Events.on(mouseConstraint, 'startdrag', (e) => {
+            const owner = findOwner(e.body);
+            if (owner && !owner.dead) {
+                owner.isGrabbed = true;
+                if (owner.voiceCooldown <= 0) { playYelp(owner.voicePitch); owner.voiceCooldown = 30; }
+            }
+        });
+        Events.on(mouseConstraint, 'enddrag', (e) => {
+            const owner = findOwner(e.body);
+            if (owner) {
+                owner.isGrabbed = false;
+                if (!owner.dead) {
+                    const speed = Math.sqrt(e.body.velocity.x ** 2 + e.body.velocity.y ** 2);
+                    if (speed > 8) damageRagdoll(owner, Math.min(120, Math.floor(speed * 5)));
+                }
+            }
+        });
+
+        // --- Collisions ---
+        Events.on(engine, 'collisionStart', (e) => {
+            for (const pair of e.pairs) {
+                const bA = pair.bodyA, bB = pair.bodyB;
+
+                // Projectile hits
+                if (bA.isProjectile || bB.isProjectile) {
+                    const bullet = bA.isProjectile ? bA : bB;
+                    const other = bA.isProjectile ? bB : bA;
+                    const hitOwner = findOwner(other);
+                    if (hitOwner && hitOwner !== bullet.ownerRagdoll && !hitOwner.dead) {
+                        damageRagdoll(hitOwner, 40);
+                        // Knockback from bullet
+                        const kx = bullet.velocity.x * 0.003;
+                        const ky = bullet.velocity.y * 0.003 - 0.005;
+                        for (const b of hitOwner.allBodies) Body.applyForce(b, b.position, { x: kx, y: ky });
+                        // Blood spray in bullet direction
+                        spawnBlood(other.position.x, other.position.y, 10 + Math.floor(Math.random() * 10), bullet.velocity.x * 0.3, bullet.velocity.y * 0.3);
+                    }
+                    // Remove bullet on any hit
+                    bullet.life = 0;
+                    continue;
+                }
+
+                const ownerA = findOwner(bA);
+                const ownerB = findOwner(bB);
+
+                if (ownerA && ownerB && ownerA !== ownerB) {
+                    const relVx = bA.velocity.x - bB.velocity.x;
+                    const relVy = bA.velocity.y - bB.velocity.y;
+                    const impact = Math.sqrt(relVx * relVx + relVy * relVy);
+                    if (impact > 5) {
+                        let stunAmount = Math.floor(impact * 5);
+                        // Sword bonus: double damage if a sword is involved
+                        if (bA.isSword || bB.isSword) stunAmount *= 2;
+                        damageRagdoll(ownerA, stunAmount);
+                        damageRagdoll(ownerB, stunAmount);
+                        // Blood at impact midpoint
+                        const mx = (bA.position.x + bB.position.x) / 2;
+                        const my = (bA.position.y + bB.position.y) / 2;
+                        const bloodCount = Math.min(20, 5 + Math.floor(impact * 1.5));
+                        spawnBlood(mx, my, bloodCount, relVx * 0.15, relVy * 0.15);
+                    }
+                } else if (ownerA && !ownerB) {
+                    const speed = Math.sqrt(bA.velocity.x ** 2 + bA.velocity.y ** 2);
+                    if (speed > 10) {
+                        damageRagdoll(ownerA, Math.floor(speed * 4));
+                        spawnBlood(bA.position.x, bA.position.y, 5 + Math.floor(speed), bA.velocity.x * 0.1, bA.velocity.y * 0.1);
+                    }
+                } else if (ownerB && !ownerA) {
+                    const speed = Math.sqrt(bB.velocity.x ** 2 + bB.velocity.y ** 2);
+                    if (speed > 10) {
+                        damageRagdoll(ownerB, Math.floor(speed * 4));
+                        spawnBlood(bB.position.x, bB.position.y, 5 + Math.floor(speed), bB.velocity.x * 0.1, bB.velocity.y * 0.1);
+                    }
+                }
+            }
+        });
+
+        // --- Helpers ---
+        function steerAngle(body, targetAngle, strength) {
+            let diff = targetAngle - body.angle;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            Body.setAngularVelocity(body, body.angularVelocity + diff * strength);
+        }
+
+        function feetOnGround(legBody, scale = 1) {
+            return legBody.position.y + 19 * scale > GROUND_Y - 15;
+        }
+
+        // --- Euphoria AI ---
+        Events.on(engine, 'beforeUpdate', () => {
+            for (const r of ragdolls) {
+                if (r.dead) continue; // Dead ragdolls get no AI
+
+                if (r.stunTimer > 0) r.stunTimer--;
+                if (r.chargeDelay > 0) {
+                    r.chargeDelay--;
+                    // Grunt when charge starts
+                    if (r.chargeDelay === 0 && r.voiceCooldown <= 0) {
+                        playGrunt(r.voicePitch);
+                        r.voiceCooldown = 40;
+                    }
+                }
+                if (r.voiceCooldown > 0) r.voiceCooldown--;
+
+                const stunned = r.stunTimer > 0;
+                const stunFactor = stunned ? Math.max(0, 1 - r.stunTimer / 30) : 1;
+                const airborne = r.torso.position.y < GROUND_Y - 120 * r.scale;
+                const hasLA = !r.detachedLimbs.has('leftArm');
+                const hasRA = !r.detachedLimbs.has('rightArm');
+                const hasLL = !r.detachedLimbs.has('leftLeg');
+                const hasRL = !r.detachedLimbs.has('rightLeg');
+                const onGroundL = hasLL && feetOnGround(r.lowerLeftLeg, r.scale);
+                const onGroundR = hasRL && feetOnGround(r.lowerRightLeg, r.scale);
+                const onGround = onGroundL || onGroundR;
+
+                // Scream when entering airborne
+                if (airborne && !r.wasAirborne && !stunned && r.voiceCooldown <= 0) {
+                    playScream(r.voicePitch);
+                    r.voiceCooldown = 60;
+                }
+                r.wasAirborne = airborne;
+
+                // Find nearest alive enemy
+                let target = null;
+                let targetDist = Infinity;
+                for (const other of ragdolls) {
+                    if (other === r || other.dead) continue;
+                    const dx = other.torso.position.x - r.torso.position.x;
+                    const dy = other.torso.position.y - r.torso.position.y;
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+                    if (dist < targetDist) { targetDist = dist; target = other; }
+                }
+
+                const shouldCharge = !r.isGrabbed && !stunned && onGround && r.chargeDelay <= 0 && target;
+
+                // 1. Torso uprighting
+                if (!r.isGrabbed) {
+                    let targetAngle = 0;
+                    if (shouldCharge && target) {
+                        const dir = target.torso.position.x > r.torso.position.x ? 1 : -1;
+                        targetAngle = dir * 0.25;
+                    }
+                    steerAngle(r.torso, targetAngle, 0.12 * stunFactor);
+                    if (onGround && !stunned) {
+                        Body.applyForce(r.torso, r.torso.position, { x: 0, y: -0.002 * stunFactor });
+                    }
+                }
+
+                // 2. Head stabilization
+                if (!r.isGrabbed) steerAngle(r.head, 0, 0.1 * stunFactor);
+
+                // 3. Burster fuse logic
+                if (r.typeName === 'burster' && !r.dead && r.fuse > 0) {
+                    r.fuse--;
+                    if (r.fuse <= 0) {
+                        burstExplode(r);
+                        continue;
+                    }
+                    // Beeping that speeds up as fuse runs out
+                    const progress = 1 - r.fuse / 600;
+                    const beepInterval = Math.max(4, Math.floor(20 - progress * 16));
+                    if (r.fuse % beepInterval === 0) playFuseBeep(progress);
+                }
+
+                // 3b. Charging / Running
+                if (shouldCharge && target) {
+                    // Battle cry while charging
+                    if (r.voiceCooldown <= 0 && Math.random() < 0.008) {
+                        playBattleCry(r.voicePitch);
+                        r.voiceCooldown = 60;
+                    }
+
+                    const dx = target.torso.position.x - r.torso.position.x;
+                    const dir = dx > 0 ? 1 : -1;
+
+                    // Gunner: keep distance — backpedal if too close
+                    if (r.type.weapon === 'gun' && targetDist < 200) {
+                        Body.applyForce(r.torso, r.torso.position, { x: -dir * 0.002, y: -r.type.liftForce });
+                    } else {
+                        Body.applyForce(r.torso, r.torso.position, { x: dir * r.type.chargeForce, y: -r.type.liftForce });
+                    }
+
+                    // Burster: start fuse when close to enemy
+                    if (r.typeName === 'burster' && r.fuse < 0 && targetDist < 80) {
+                        r.fuse = 600; // ~10 seconds at 60fps
+                    }
+
+                    // Gunner: shoot projectiles (needs right arm)
+                    if (r.type.weapon === 'gun' && hasRA) {
+                        if (r.shootCooldown > 0) r.shootCooldown--;
+                        if (r.shootCooldown <= 0) {
+                            fireProjectile(r, target);
+                            r.shootCooldown = 90;
+                        }
+                        // Aim right arm at target
+                        const aimDy = target.torso.position.y - r.torso.position.y;
+                        const aimAngle = Math.atan2(aimDy, dx) * 0.5;
+                        steerAngle(r.upperRightArm, aimAngle, 0.15);
+                        steerAngle(r.lowerRightArm, aimAngle * 0.5, 0.1);
+                    }
+
+                    const t = Date.now() * 0.012;
+                    const sinL = Math.sin(t);
+                    const sinR = Math.sin(t + Math.PI);
+
+                    if (hasLL) {
+                        steerAngle(r.upperLeftLeg, sinL * 0.9 * dir, 0.15);
+                        steerAngle(r.lowerLeftLeg, Math.max(0, -sinL * dir) * 1.0, 0.12);
+                    }
+                    if (hasRL) {
+                        steerAngle(r.upperRightLeg, sinR * 0.9 * dir, 0.15);
+                        steerAngle(r.lowerRightLeg, Math.max(0, -sinR * dir) * 1.0, 0.12);
+                    }
+
+                    if (onGroundL && sinL * dir < 0)
+                        Body.applyForce(r.lowerLeftLeg, r.lowerLeftLeg.position, { x: dir * 0.0015, y: -0.001 });
+                    if (onGroundR && sinR * dir < 0)
+                        Body.applyForce(r.lowerRightLeg, r.lowerRightLeg.position, { x: dir * 0.0015, y: -0.001 });
+
+                    // Swordsman: big sword swing arc on right arm
+                    if (r.type.weapon === 'sword') {
+                        if (hasRA) {
+                            const swingT = Date.now() * 0.015;
+                            const swing = Math.sin(swingT) * 2.0;
+                            steerAngle(r.upperRightArm, swing * dir, 0.2);
+                            steerAngle(r.lowerRightArm, swing * dir * 0.5 - 0.5, 0.15);
+                            if (Math.abs(Math.sin(swingT) - Math.sin(swingT - 0.015)) > 0.014 && Math.sin(swingT) > 0.95) {
+                                playSwordSwing();
+                            }
+                        }
+                        if (hasLA) {
+                            steerAngle(r.upperLeftArm, sinR * 1.0 * dir, 0.1);
+                            steerAngle(r.lowerLeftArm, -0.8, 0.06);
+                        }
+                    } else if (r.type.weapon !== 'gun') {
+                        // Default arm pumping for non-weapon types
+                        if (hasLA) {
+                            steerAngle(r.upperLeftArm, sinR * 1.0 * dir, 0.1);
+                            steerAngle(r.lowerLeftArm, -0.8, 0.06);
+                        }
+                        if (hasRA) {
+                            steerAngle(r.upperRightArm, sinL * 1.0 * dir, 0.1);
+                            steerAngle(r.lowerRightArm, -0.8, 0.06);
+                        }
+                    } else {
+                        // Gunner: left arm pumps, right arm aims
+                        if (hasLA) {
+                            steerAngle(r.upperLeftArm, sinR * 1.0 * dir, 0.1);
+                            steerAngle(r.lowerLeftArm, -0.8, 0.06);
+                        }
+                    }
+                }
+                // 4. Normal balancing
+                else if (!r.isGrabbed && !stunned && !airborne) {
+                    if (hasLL) {
+                        steerAngle(r.upperLeftLeg, 0, 0.1 * stunFactor);
+                        steerAngle(r.lowerLeftLeg, 0, 0.08 * stunFactor);
+                    }
+                    if (hasRL) {
+                        steerAngle(r.upperRightLeg, 0, 0.1 * stunFactor);
+                        steerAngle(r.lowerRightLeg, 0, 0.08 * stunFactor);
+                    }
+
+                    if (onGround) {
+                        const spread = 0.0005 * stunFactor;
+                        if (hasLL) Body.applyForce(r.lowerLeftLeg, r.lowerLeftLeg.position, { x: -spread, y: 0.0004 });
+                        if (hasRL) Body.applyForce(r.lowerRightLeg, r.lowerRightLeg.position, { x: spread, y: 0.0004 });
+                    }
+                    if (Math.abs(r.torso.angle) > 0.2 && onGround) {
+                        const step = r.torso.angle * 0.001 * stunFactor;
+                        if (hasLL) Body.applyForce(r.lowerLeftLeg, r.lowerLeftLeg.position, { x: step, y: 0 });
+                        if (hasRL) Body.applyForce(r.lowerRightLeg, r.lowerRightLeg.position, { x: step, y: 0 });
+                    }
+
+                    if (hasLA) {
+                        steerAngle(r.upperLeftArm, 0.2, 0.04 * stunFactor);
+                        steerAngle(r.lowerLeftArm, 0, 0.03 * stunFactor);
+                    }
+                    if (hasRA) {
+                        steerAngle(r.upperRightArm, -0.2, 0.04 * stunFactor);
+                        steerAngle(r.lowerRightArm, 0, 0.03 * stunFactor);
+                    }
+
+                    if (Math.abs(r.torso.angle) > 0.5) {
+                        const bd = r.torso.angle > 0 ? 1 : -1;
+                        if (bd > 0 && hasRA) Body.applyForce(r.lowerRightArm, r.lowerRightArm.position, { x: bd * 0.0008, y: -0.0005 });
+                        if (bd < 0 && hasLA) Body.applyForce(r.lowerLeftArm, r.lowerLeftArm.position, { x: bd * 0.0008, y: -0.0005 });
+                    }
+                }
+                // 5. Airborne flailing
+                else if (!r.isGrabbed && airborne && !stunned) {
+                    const t = Date.now() * 0.008;
+                    const f = 0.0006;
+                    if (hasLA) {
+                        Body.applyForce(r.lowerLeftArm, r.lowerLeftArm.position, { x: Math.sin(t) * f, y: Math.cos(t) * f });
+                        steerAngle(r.upperLeftArm, -1.2, 0.03);
+                    }
+                    if (hasRA) {
+                        Body.applyForce(r.lowerRightArm, r.lowerRightArm.position, { x: Math.sin(t + Math.PI) * f, y: Math.cos(t + Math.PI) * f });
+                        steerAngle(r.upperRightArm, 1.2, 0.03);
+                    }
+                }
+                // 6. Grabbed: struggle
+                else if (r.isGrabbed) {
+                    const t = Date.now() * 0.012;
+                    const sf = 0.0004;
+                    if (hasLA) Body.applyForce(r.lowerLeftArm, r.lowerLeftArm.position, { x: Math.sin(t * 1.3) * sf, y: Math.cos(t * 1.7) * sf - 0.0002 });
+                    if (hasRA) Body.applyForce(r.lowerRightArm, r.lowerRightArm.position, { x: Math.sin(t * 1.5 + 2) * sf, y: Math.cos(t * 1.1 + 1) * sf - 0.0002 });
+                    if (hasLL) Body.applyForce(r.lowerLeftLeg, r.lowerLeftLeg.position, { x: Math.sin(t * 1.1) * sf * 0.8, y: Math.cos(t * 0.9) * sf * 0.5 });
+                    if (hasRL) Body.applyForce(r.lowerRightLeg, r.lowerRightLeg.position, { x: Math.sin(t * 1.4 + 3) * sf * 0.8, y: Math.cos(t * 1.2 + 2) * sf * 0.5 });
+                }
+
+                if (r.stunTimer === 1) r.chargeDelay = Math.random() * 60 + 30;
+            }
+
+            // Projectile lifecycle
+            for (let i = projectiles.length - 1; i >= 0; i--) {
+                const p = projectiles[i];
+                p.life--;
+                if (p.life <= 0) {
+                    Composite.remove(engine.world, p);
+                    projectiles.splice(i, 1);
+                }
+            }
+        });
+
+        // --- Rendering ---
+        function drawLine(ax, ay, bx, by) {
+            ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+        }
+
+        function drawLimb(upper, lower, halfLen) {
+            const uT = getPoint(upper, 0, -halfLen), uB = getPoint(upper, 0, halfLen);
+            const lT = getPoint(lower, 0, -halfLen), lB = getPoint(lower, 0, halfLen);
+            drawLine(uT.x, uT.y, uB.x, uB.y);
+            drawLine(lT.x, lT.y, lB.x, lB.y);
+        }
+
+        function drawXEyes(r, col) {
+            const sc = r.scale;
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 2;
+            const drawX = (cx, cy, sz) => { drawLine(cx-sz,cy-sz,cx+sz,cy+sz); drawLine(cx-sz,cy+sz,cx+sz,cy-sz); };
+            const eL = getPoint(r.head, -6 * sc, -3 * sc), eR = getPoint(r.head, 6 * sc, -3 * sc);
+            drawX(eL.x, eL.y, 3 * sc); drawX(eR.x, eR.y, 3 * sc);
+        }
+
+        function drawRagdoll(r) {
+            const sc = r.scale;
+            const color = COLORS[r.colorIndex];
+            const parseHex = (hex) => [parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16)];
+
+            let col;
+            if (r.dead) {
+                const nc = parseHex(color.normal);
+                col = `rgba(${nc[0]},${nc[1]},${nc[2]},0.5)`;
+            } else if (r.fuse > 0) {
+                // Burster fuse: flash between normal and bright red, faster as fuse decreases
+                const flashRate = 3 + (600 - r.fuse) * 0.06; // gets faster
+                const flash = Math.sin(Date.now() * flashRate * 0.01) > 0;
+                col = flash ? '#ff2200' : '#ffaa00';
+            } else {
+                const s = Math.min(1, r.stunTimer / 30);
+                const nc = parseHex(color.normal), sc2 = parseHex(color.stunned);
+                col = `rgb(${Math.floor(nc[0]+(sc2[0]-nc[0])*s)},${Math.floor(nc[1]+(sc2[1]-nc[1])*s)},${Math.floor(nc[2]+(sc2[2]-nc[2])*s)})`;
+            }
+
+            ctx.strokeStyle = col;
+            ctx.lineWidth = r.typeName === 'burster' ? 3 : 4;
+            ctx.lineCap = 'round';
+
+            // Head
+            ctx.beginPath();
+            ctx.arc(r.head.position.x, r.head.position.y, 18 * sc, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Burster fuse glow ring
+            if (r.fuse > 0) {
+                const progress = 1 - r.fuse / 600;
+                ctx.strokeStyle = `rgba(255, ${Math.floor(100 - progress * 100)}, 0, ${0.3 + progress * 0.5})`;
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(r.torso.position.x, r.torso.position.y, 30 * sc + progress * 20, 0, Math.PI * 2 * progress);
+                ctx.stroke();
+                ctx.strokeStyle = col;
+                ctx.lineWidth = r.typeName === 'burster' ? 3 : 4;
+            }
+
+            // Eyes
+            if (r.dead || r.stunTimer > 20) {
+                drawXEyes(r, col);
+            } else {
+                const eL = getPoint(r.head, -6 * sc, -3 * sc), eR = getPoint(r.head, 6 * sc, -3 * sc);
+                ctx.fillStyle = col;
+                ctx.beginPath();
+                ctx.arc(eL.x, eL.y, 2.5 * sc, 0, Math.PI * 2);
+                ctx.arc(eR.x, eR.y, 2.5 * sc, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Torso
+            const tT = getPoint(r.torso, 0, -27 * sc), tB = getPoint(r.torso, 0, 27 * sc);
+            drawLine(tT.x, tT.y, tB.x, tB.y);
+
+            // Limbs (draw all, including detached — they render at their physics position)
+            drawLimb(r.upperLeftArm, r.lowerLeftArm, 16 * sc);
+            drawLimb(r.upperRightArm, r.lowerRightArm, 16 * sc);
+            drawLimb(r.upperLeftLeg, r.lowerLeftLeg, 19 * sc);
+            drawLimb(r.upperRightLeg, r.lowerRightLeg, 19 * sc);
+
+            // Blood stumps where limbs were detached
+            for (const limbName of r.detachedLimbs) {
+                const g = LIMB_GROUPS[limbName];
+                const stump = getPoint(r.torso, g.stumpOffset[0] * sc, g.stumpOffset[1] * sc);
+                ctx.fillStyle = '#8b0000';
+                ctx.beginPath();
+                ctx.arc(stump.x, stump.y, 5 * sc, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Sword
+            if (r.sword) {
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 3;
+                const sT = getPoint(r.sword, 0, -20 * sc);
+                const sB = getPoint(r.sword, 0, 20 * sc);
+                drawLine(sT.x, sT.y, sB.x, sB.y);
+                // Hilt crossguard
+                ctx.lineWidth = 2;
+                const hilt = getPoint(r.sword, 0, 12 * sc);
+                const hL = getPoint(r.sword, -5 * sc, 12 * sc);
+                const hR = getPoint(r.sword, 5 * sc, 12 * sc);
+                drawLine(hL.x, hL.y, hR.x, hR.y);
+                ctx.strokeStyle = col;
+                ctx.lineWidth = r.typeName === 'burster' ? 3 : 4;
+            }
+
+            // Gun
+            if (r.type.weapon === 'gun') {
+                const hand = getPoint(r.lowerRightArm, 0, 16 * sc);
+                ctx.fillStyle = '#aaaaaa';
+                ctx.save();
+                ctx.translate(hand.x, hand.y);
+                ctx.rotate(r.lowerRightArm.angle);
+                ctx.fillRect(-2 * sc, -8 * sc, 4 * sc, 12 * sc);
+                ctx.restore();
+            }
+
+            // HP hearts above head
+            if (!r.dead) {
+                const maxHp = r.type.hp;
+                const hx = r.head.position.x - (maxHp * 8);
+                const hy = r.head.position.y - 38 * sc;
+                ctx.font = `${Math.floor(14 * sc)}px monospace`;
+                for (let i = 0; i < maxHp; i++) {
+                    ctx.fillStyle = i < r.hp ? '#ff4466' : 'rgba(255,255,255,0.15)';
+                    ctx.fillText('\u2665', hx + i * 16 * sc, hy);
+                }
+            }
+
+            // Status text
+            if (!r.dead) {
+                ctx.font = `${Math.floor(12 * sc)}px monospace`;
+                const textY = r.head.position.y - 48 * sc;
+                if (r.fuse > 0) {
+                    const progress = 1 - r.fuse / 600;
+                    ctx.fillStyle = `rgba(255,${Math.floor(50 + (1-progress)*150)},0,0.8)`;
+                    ctx.fillText('BOOM!', r.head.position.x - 20 * sc, textY);
+                } else if (r.stunTimer > 0) {
+                    ctx.fillStyle = 'rgba(255,100,100,0.6)';
+                    ctx.fillText('STUNNED', r.head.position.x - 28 * sc, textY);
+                } else if (r.isGrabbed) {
+                    ctx.fillStyle = 'rgba(255,200,100,0.6)';
+                    ctx.fillText('HELP!', r.head.position.x - 18 * sc, textY);
+                } else if (r.chargeDelay <= 0 && ragdolls.filter(o => !o.dead && o !== r).length > 0) {
+                    ctx.fillStyle = 'rgba(255,80,80,0.4)';
+                    ctx.fillText(r.type.label, r.head.position.x - 26 * sc, textY);
+                }
+            }
+        }
+
+        function render() {
+            ctx.clearRect(0, 0, W, H);
+            ctx.fillStyle = '#1a1a2e';
+            ctx.fillRect(0, 0, W, H);
+
+            ctx.fillStyle = '#2a2a4a';
+            ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y + 20);
+
+            // Draw blood stains
+            for (const s of bloodStains) {
+                ctx.globalAlpha = s.opacity;
+                ctx.fillStyle = s.color;
+                ctx.beginPath();
+                ctx.ellipse(s.x, s.y, s.rx, s.ry, s.angle, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.globalAlpha = 1;
+
+            // Draw all ragdolls
+            for (const r of ragdolls) drawRagdoll(r);
+
+            // Draw projectiles
+            for (const p of projectiles) {
+                const alpha = Math.min(1, p.life / 30);
+                ctx.fillStyle = `rgba(255, 220, 100, ${alpha})`;
+                ctx.beginPath();
+                ctx.arc(p.position.x, p.position.y, 4, 0, Math.PI * 2);
+                ctx.fill();
+                // Trail
+                ctx.strokeStyle = `rgba(255, 180, 50, ${alpha * 0.5})`;
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(p.position.x, p.position.y);
+                ctx.lineTo(p.position.x - p.velocity.x * 3, p.position.y - p.velocity.y * 3);
+                ctx.stroke();
+            }
+
+            // Draw particles
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.vy += p.blood ? 0.25 : 0.15; // blood has heavier gravity
+                p.life -= 0.02;
+                if (p.life <= 0) { particles.splice(i, 1); continue; }
+
+                // Blood particles leave stains on ground/walls
+                if (p.blood && (p.y >= GROUND_Y || p.x <= 0 || p.x >= W)) {
+                    const stainY = Math.min(p.y, GROUND_Y + Math.random() * 3);
+                    const stainX = Math.max(0, Math.min(W, p.x));
+                    bloodStains.push({
+                        x: stainX, y: stainY,
+                        rx: p.size * (1 + Math.random() * 1.5),
+                        ry: p.size * (0.3 + Math.random() * 0.6),
+                        angle: Math.random() * Math.PI,
+                        color: p.color,
+                        opacity: 0.6 + Math.random() * 0.4,
+                    });
+                    if (bloodStains.length > MAX_STAINS) bloodStains.shift();
+                    particles.splice(i, 1);
+                    continue;
+                }
+
+                ctx.globalAlpha = p.life;
+                ctx.fillStyle = p.color;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.globalAlpha = 1;
+
+            requestAnimationFrame(render);
+        }
+
+        // --- Key bindings ---
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Space') {
+                e.preventDefault();
+                const x = 100 + Math.random() * (W - 200);
+                spawnOne(x, 100);
+            }
+            if (e.key === 'b' || e.key === 'B') {
+                e.preventDefault();
+                const x = 100 + Math.random() * (W - 200);
+                spawnOne(x, 100, 'burster');
+            }
+            if (e.key === 's' || e.key === 'S') {
+                e.preventDefault();
+                const x = 100 + Math.random() * (W - 200);
+                spawnOne(x, 100, 'swordsman');
+            }
+            if (e.key === 'g' || e.key === 'G') {
+                e.preventDefault();
+                const x = 100 + Math.random() * (W - 200);
+                spawnOne(x, 100, 'gunner');
+            }
+            if (e.key === 'r' || e.key === 'R') {
+                spawnInitial();
+            }
+        });
+
+        Runner.run(runner, engine);
+        render();
+    </script>
+</body>
+</html>
